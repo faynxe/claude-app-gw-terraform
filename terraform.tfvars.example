@@ -1,0 +1,87 @@
+# Copy to terraform.tfvars and fill in. Secrets are never set here — pass them
+# via environment variables:
+#   TF_VAR_db_password         RDS master password
+#   TF_VAR_oidc_client_secret  IdP confidential client secret
+#   TF_VAR_dd_api_key          OTLP destination header value (if forwarding telemetry)
+
+region      = "us-east-1"
+env         = "demo"
+name_prefix = "ccgw"
+
+# --- Networking ---------------------------------------------------------------
+# Option 1: let TF create the VPC (2 public subnets / 2 AZs + IGW); destroy cleans it up.
+create_vpc = true
+vpc_cidr   = "10.20.0.0/16"
+# Option 2: deploy into your existing VPC — set create_vpc = false and fill these:
+# create_vpc      = false
+# vpc_id          = "vpc-xxxxxxxx"
+# task_subnet_ids = ["subnet-aaaa", "subnet-bbbb"] # prod: PRIVATE subnets behind NAT
+# alb_subnet_ids  = ["subnet-aaaa", "subnet-bbbb"] # >= 2 AZs
+
+assign_public_ip = true # demo: NAT-free egress from public subnets. prod: false + private subnets
+
+# ALB ingress: empty = the whole VPC CIDR (demo). Prod: your developer VPN/corp CIDRs.
+ingress_cidrs = []
+
+# Private AWS-service connectivity (Bedrock/Secrets/ECR/Logs interface endpoints
+# + free S3 gateway endpoint). ~$7.3/mo per endpoint per AZ. NOTE: fails if the
+# VPC already has a private-DNS endpoint for any of these services.
+create_vpc_endpoints = false
+# With endpoints on, private DNS intercepts these AWS hostnames VPC-WIDE — any
+# OTHER in-VPC workload (bastion, CI runner) calling them must be allowed through:
+# endpoint_client_sg_ids = ["sg-xxxxxxxx"]
+
+# --- Image ----------------------------------------------------------------------
+# Pin both to the same Claude Code release, and keep developer CLIs on it too.
+claude_version = "2.1.229"
+image_tag      = "2.1.229" # prod: your CI's git-SHA tag
+# ECR ownership:
+#   demo/greenfield -> create both (defaults below); build via the CodeBuild project
+#   prod            -> create_ecr=false, create_codebuild=false, set ecr_repo_name;
+#                      your CI builds/pushes (replicate modules/image/buildspec.yml)
+create_ecr       = true
+create_codebuild = true
+ecr_repo_name    = "" # required (existing repo name) when create_ecr = false
+
+# --- RDS ------------------------------------------------------------------------
+db_instance_class = "db.t3.micro"
+db_multi_az       = false # true for prod
+# Durability (defaults are prod-safe). With spend limits enabled, Postgres holds
+# durable spend counters, caps, audit trail, and PII — losing it silently removes
+# every cap. Relax these ONLY for disposable demo stacks:
+# db_deletion_protection   = false
+# db_backup_retention_days = 1
+# db_skip_final_snapshot   = true
+
+# --- ECS ------------------------------------------------------------------------
+# desired_count = 2   # default; stateless replicas across AZs. 1 for a cheap demo.
+
+# --- OIDC / IdP (external — owned by your identity team) -------------------------
+oidc_issuer           = "https://<your-idp-issuer>" # must serve /.well-known/openid-configuration
+oidc_client_id        = "<client-id>"
+oidc_groups_claim     = "groups" # Cognito: cognito:groups | Entra app roles: roles
+oidc_scopes           = ["openid", "profile", "email"] # add offline_access if your IdP supports it (silent refresh)
+allowed_email_domains = ["example.com"]
+
+# --- Gateway app config -----------------------------------------------------------
+public_url        = "http://localhost:8090" # overridden by the DNS+TLS block below when set
+session_ttl_hours = 8                       # without offline_access there is no silent refresh; 1h otherwise
+admin_groups      = ["platform-admins"]     # IdP groups allowed to call the spend-limits admin API
+fail_closed_on_error = false                # true: block inference when the spend store is unreachable
+
+# --- Telemetry (OTLP/HTTP) ---------------------------------------------------------
+otlp_url = "http://localhost:4318" # prod e.g.: https://api.datadoghq.com/api/v2/otlp
+
+# --- DNS + TLS ----------------------------------------------------------------------
+# The cert is BROUGHT, never issued here. Prod: a public DNS-validated ACM cert
+# (no client-side trust setup). Testing: ./import-cert.sh <fqdn> mints a mini-CA +
+# CA-signed leaf — clients must then trust the CA (OS trust store or
+# NODE_EXTRA_CA_CERTS); the CLI hard-fails on untrusted chains, and a bare
+# self-signed leaf does NOT verify. Register https://<fqdn>/oauth/callback on the
+# IdP client. Zone: bring your org's private zone (zone_id) in prod;
+# create_private_zone=true is for self-contained testing.
+# cert_arn            = "arn:aws:acm:<region>:<account>:certificate/<id>"
+# create_private_zone = false
+# zone_id             = "Z0XXXXXXXXXXXX"
+# zone_name           = "internal.example.com"
+# gateway_host_label  = "claude-gw" # FQDN = <label>.<zone_name>

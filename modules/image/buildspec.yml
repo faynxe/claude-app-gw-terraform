@@ -1,0 +1,93 @@
+# Demo CodeBuild builder for the gateway image — verified supply chain
+# (AWS-sample parity): import Anthropic's release-signing GPG key and CHECK its
+# fingerprint, verify the release manifest against its detached signature, then
+# verify the binary's SHA-256 against that signed manifest before it goes
+# anywhere near `docker build`. Fails closed at every step.
+#
+# The project uses NO_SOURCE, so this buildspec generates its own build context
+# (Dockerfile) inline. The image contract matches the compute module's task
+# definition: /bin/sh present (entrypoint writes gateway.yaml from the injected
+# secret), `claude` on PATH, port 8090, ca-certificates for the HTTPS legs
+# (OIDC IdP, OTLP relay).
+#
+# Env from the CodeBuild project: ECR_URI, CLAUDE_VERSION, AWS_ACCOUNT_ID.
+# In a real CI (GitHub Actions etc.), replicate the verify block verbatim and
+# tag by git SHA instead of CLAUDE_VERSION (see README.md "Image supply chain").
+version: 0.2
+
+env:
+  variables:
+    RELEASES_URL: "https://downloads.claude.ai/claude-code-releases"
+    KEYS_URL: "https://downloads.claude.ai/keys/claude-code.asc"
+    # Anthropic Claude Code release signing key fingerprint. If Anthropic ever
+    # rotates the key, take the new value from the official docs — never from
+    # the download itself.
+    GPG_FINGERPRINT: "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+
+phases:
+  install:
+    commands:
+      - command -v gpg >/dev/null 2>&1 || dnf install -y gnupg2 || yum install -y gnupg2
+      - command -v jq  >/dev/null 2>&1 || dnf install -y jq     || yum install -y jq
+  pre_build:
+    commands:
+      - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$ECR_URI"
+  build:
+    commands:
+      - |
+        set -euo pipefail
+        export DOCKER_BUILDKIT=1
+        REPO_NAME="${ECR_URI##*/}"
+
+        # Idempotent: the version tag encodes the binary; if it exists, skip.
+        if aws ecr describe-images --repository-name "$REPO_NAME" \
+             --image-ids imageTag="$CLAUDE_VERSION" >/dev/null 2>&1; then
+          echo "image $ECR_URI:$CLAUDE_VERSION already in ECR — nothing to rebuild"
+          echo skip > /tmp/skip-push
+        else
+          # 1. Import + verify the release-signing key (fingerprint pinned above).
+          curl -fsSL "$KEYS_URL" | gpg --import
+          gpg --fingerprint security@anthropic.com | tr -d ' ' | grep -qi "$GPG_FINGERPRINT" \
+            || { echo "GPG key fingerprint mismatch — refusing to trust this key" >&2; exit 1; }
+
+          # 2. Verify the signed manifest, then the binary against it.
+          curl -fsSL -o manifest.json     "$RELEASES_URL/$CLAUDE_VERSION/manifest.json"
+          curl -fsSL -o manifest.json.sig "$RELEASES_URL/$CLAUDE_VERSION/manifest.json.sig"
+          gpg --verify manifest.json.sig manifest.json \
+            || { echo "manifest signature verification FAILED — do not trust this artifact" >&2; exit 1; }
+          EXPECTED_SHA="$(jq -r '.platforms["linux-x64"].checksum' manifest.json)"
+          echo "$EXPECTED_SHA" | grep -Eq '^[a-f0-9]{64}$' \
+            || { echo "could not read linux-x64 checksum from manifest" >&2; exit 1; }
+          curl -fL -o claude "$RELEASES_URL/$CLAUDE_VERSION/linux-x64/claude"
+          ACTUAL_SHA="$(sha256sum claude | awk '{print $1}')"
+          [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] \
+            || { echo "SHA256 mismatch: got $ACTUAL_SHA, expected $EXPECTED_SHA" >&2; exit 1; }
+          echo "binary SHA256 verified against the GPG-signed manifest"
+
+          # 3. Build. Config is NOT baked (delivered via Secrets Manager by the
+          # compute module), so the image is just the verified binary + a shell.
+          cat > Dockerfile <<'EOF'
+        FROM debian:12-slim
+        RUN apt-get update \
+         && apt-get install -y --no-install-recommends ca-certificates \
+         && rm -rf /var/lib/apt/lists/* \
+         && mkdir -p /etc/claude
+        COPY --chmod=0755 claude /usr/local/bin/claude
+        ENV CLAUDE_CONFIG_DIR=/tmp/.claude
+        EXPOSE 8090
+        EOF
+          docker build --platform=linux/amd64 -t "$ECR_URI:$CLAUDE_VERSION" .
+          docker tag "$ECR_URI:$CLAUDE_VERSION" "$ECR_URI:latest"
+        fi
+  post_build:
+    commands:
+      - |
+        set -eu
+        if [ -f /tmp/skip-push ]; then
+          echo "push skipped (image already present)"
+        else
+          docker push "$ECR_URI:$CLAUDE_VERSION"
+          # :latest is a demo convenience; on an IMMUTABLE repo the re-push fails
+          # by design — tolerate it and rely on the version tag.
+          docker push "$ECR_URI:latest" || echo "WARN: :latest push refused (immutable repo?) — use tag $CLAUDE_VERSION"
+        fi

@@ -1,0 +1,79 @@
+# Claude Apps Gateway config — rendered by Terraform (templatefile).
+# App SEMANTICS (managed.policies, model list) live here in git, not in HCL.
+# Secrets are injected at runtime via ECS `secrets:` -> $${ENV}, never rendered here.
+
+listen:
+  host: 0.0.0.0
+  port: 8090
+  public_url: ${public_url}
+
+oidc:
+  issuer: ${oidc_issuer}
+  client_id: ${oidc_client_id}
+  client_secret: $${OIDC_CLIENT_SECRET}
+  groups_claim: ${oidc_groups_claim}
+  scopes: [${scopes}]
+%{ if length(allowed_email_domains) > 0 ~}
+  allowed_email_domains: [${allowed_email_domains}]
+%{ endif ~}
+
+session:
+  jwt_secret: $${GATEWAY_JWT_SECRET}
+  ttl_hours: ${session_ttl_hours}
+
+store:
+  # Credentials split OUT of the URL (AWS-sample style, per the config docs):
+  # store.username/password take precedence and accept ANY characters, while a
+  # URL-embedded password breaks on @ / # etc. Host/port/db are non-secret and
+  # known at apply time -> rendered by Terraform; only the password is a
+  # boot-time env expansion from Secrets Manager. sslmode=require: RDS force_ssl.
+  postgres_url: postgres://${db_host}:${db_port}/${db_name}?sslmode=require
+  username: ${db_username}
+  password: $${DB_PASSWORD}
+
+upstreams:
+  - provider: bedrock
+    region: ${region}
+    auth: {}                                   # Fargate task role (default cred chain)
+
+auto_include_builtin_models: false
+models:
+  - id: claude-opus-4-8
+    label: Claude Opus 4.8
+    upstream_model: { bedrock: us.anthropic.claude-opus-4-8 }
+  - id: claude-sonnet-4-6
+    label: Claude Sonnet 4.6
+    upstream_model: { bedrock: us.anthropic.claude-sonnet-4-6 }
+  - id: claude-haiku-4-5
+    label: Claude Haiku 4.5
+    upstream_model: { bedrock: us.anthropic.claude-haiku-4-5-20251001-v1:0 }
+
+admin:
+  write_keys:
+    - { id: demo-admin, key: "$${GATEWAY_ADMIN_WRITE_KEY}" }
+  admin_groups: [${admin_groups}]
+  blocked_message: "${blocked_message}"
+
+enforcement:
+  fail_closed_on_error: ${fail_closed_on_error}
+
+telemetry:
+  forward_to:
+    - url: $${OTLP_URL}
+      headers:
+        DD-API-KEY: $${DD_API_KEY}
+
+managed:
+  policies:
+    - match: { groups: [pilot-engineers] }
+      cli:
+        availableModels: [claude-haiku-4-5, claude-sonnet-4-6]
+        enforceAvailableModels: true
+    - match: { groups: [ml-leads] }
+      cli:
+        availableModels: [claude-opus-4-8, claude-sonnet-4-6, claude-haiku-4-5]
+        enforceAvailableModels: true
+    - match: {}
+      cli:
+        availableModels: [claude-haiku-4-5]
+        enforceAvailableModels: true
